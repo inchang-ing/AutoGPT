@@ -21,10 +21,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - mode: baseline
-            sha: bcc3c4bd35e28275980d0e27150820c7a83bbc68
-          - mode: review
-            sha: 6190687e60bb13e10ede7fb75b690e8ff173e4e8
+          - mode: final
+            sha: afb077da785d2cbccd0a95a3fb1bbdf16e945888
     services:
       clamav:
         image: clamav/clamav-debian:latest
@@ -62,7 +60,7 @@ jobs:
       - name: Verify source
         run: |
           test "$(git rev-parse HEAD)" = "$TARGET_SHA"
-          case "$VALIDATION_MODE" in baseline|review|final) ;; *) exit 1 ;; esac
+          case "$VALIDATION_MODE" in baseline|final) ;; *) exit 1 ;; esac
           mkdir -p linux-validation
           printf 'source=%s\nmode=%s\n' "$TARGET_SHA" "$VALIDATION_MODE" | tee linux-validation/source.txt
       - name: Set up Python 3.12
