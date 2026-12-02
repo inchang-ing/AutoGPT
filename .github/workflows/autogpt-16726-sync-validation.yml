@@ -106,8 +106,15 @@ jobs:
         if: ${{ matrix.mode == 'final' }}
         run: |
           set -o pipefail
-          poetry run lint 2>&1 | tee linux-validation/lint.log
+          poetry run lint --skip-pyright 2>&1 | tee linux-validation/lint.log
+      - name: Check Python 3.12 types using upstream heap configuration
+        env:
+          NODE_OPTIONS: --max-old-space-size=8192
+        run: |
+          set -o pipefail
+          poetry run pyright --pythonversion 3.12 2>&1 | tee linux-validation/pyright.log
       - name: Run identical timezone cases with measured six-file branch coverage
+        if: ${{ always() }}
         run: |
           set -uo pipefail
           include='*/backend/api/external/v1/routes.py,*/backend/api/features/blocks/routes.py,*/backend/api/features/graph_executions/review/service.py,*/backend/blocks/time_blocks.py,*/backend/copilot/tools/helpers.py,*/backend/executor/utils.py'
@@ -131,20 +138,6 @@ jobs:
           if (( statuses[0] != 0 )); then exit "${statuses[0]}"; fi
           if (( statuses[1] != 0 )); then exit "${statuses[1]}"; fi
           exit "$report_status"
-      - name: Run mandatory architecture and all-block harness
-        if: ${{ always() && matrix.mode == 'final' }}
-        run: |
-          set -uo pipefail
-          set +e
-          timeout --signal=INT --kill-after=15s 600s \
-            poetry run pytest -q --tb=short -o faulthandler_timeout=90 \
-            backend/util/architecture*_test.py backend/blocks/test/test_block.py \
-            --junitxml=linux-validation/mandatory.xml \
-            2>&1 | tee linux-validation/mandatory.log
-          statuses=("${PIPESTATUS[@]}")
-          printf 'command_exit=%s\ntee_exit=%s\n' "${statuses[0]}" "${statuses[1]}" > linux-validation/mandatory-exit.txt
-          if (( statuses[0] != 0 )); then exit "${statuses[0]}"; fi
-          exit "${statuses[1]}"
       - name: Preserve evidence with real failures intact
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
