@@ -1,0 +1,158 @@
+name: AutoGPT 16726 current-dev regression validation
+
+on:
+  push:
+    branches: [codex/ci-autogpt-16726-sync-20261202]
+    paths: [.github/workflows/autogpt-16726-sync-validation.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: autogpt-16726-sync-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: github.repository == 'inchang-ing/AutoGPT'
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: baseline
+            sha: bcc3c4bd35e28275980d0e27150820c7a83bbc68
+          - mode: review
+            sha: 6190687e60bb13e10ede7fb75b690e8ff173e4e8
+    services:
+      clamav:
+        image: clamav/clamav-debian:latest
+        ports: ["3310:3310"]
+        env:
+          CLAMAV_NO_FRESHCLAMD: "false"
+          CLAMD_CONF_StreamMaxLength: 50M
+          CLAMD_CONF_MaxFileSize: 100M
+          CLAMD_CONF_MaxScanSize: 100M
+          CLAMD_CONF_MaxThreads: 4
+          CLAMD_CONF_ReadTimeout: 300
+        options: >-
+          --health-cmd "clamdscan --version || exit 1"
+          --health-interval 30s
+          --health-timeout 10s
+          --health-retries 5
+          --health-start-period 180s
+    defaults:
+      run:
+        shell: bash
+        working-directory: autogpt_platform/backend
+    env:
+      TARGET_SHA: ${{ matrix.sha }}
+      VALIDATION_MODE: ${{ matrix.mode }}
+      CI: "true"
+      PLAIN_OUTPUT: "true"
+      RUN_ENV: local
+      JWT_JWKS_URL: http://localhost:3000/api/auth/jwks
+    steps:
+      - name: Checkout exact source without persisted credentials
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+      - name: Verify source
+        run: |
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
+          case "$VALIDATION_MODE" in baseline|review|final) ;; *) exit 1 ;; esac
+          mkdir -p linux-validation
+          printf 'source=%s\nmode=%s\n' "$TARGET_SHA" "$VALIDATION_MODE" | tee linux-validation/source.txt
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Install repository-pinned Poetry and dependencies
+        run: |
+          POETRY_VERSION=$(python ../../.github/workflows/scripts/get_package_version_from_lockfile.py poetry)
+          curl --fail --silent --show-error --location https://install.python-poetry.org | POETRY_VERSION="$POETRY_VERSION" python3 -
+          "$HOME/.local/bin/poetry" install --no-interaction
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Generate real Prisma client and type stub
+        uses: ./.github/actions/generate-prisma-client
+      - name: Generate ephemeral encryption material
+        run: echo "ENCRYPTION_KEY=$(openssl rand -base64 32 | tr '+/' '-_')" >> "$GITHUB_ENV"
+      - name: Record actual imports and dependencies
+        run: |
+          poetry run python - <<'PY' | tee linux-validation/runtime.log
+          import platform, sys
+          import backend, autogpt_libs, prisma
+          from importlib.metadata import version
+          print(platform.platform(), sys.version, sys.executable, sep="\n")
+          for module in (backend, autogpt_libs, prisma):
+              print(module.__name__, module.__file__)
+          for package in ("poetry", "pytest", "coverage", "black", "isort", "ruff"):
+              print(package, version(package))
+          PY
+          poetry show --no-ansi > linux-validation/dependencies.txt
+      - name: Wait for actual ClamAV daemon
+        env:
+          CLAMAV_CONTAINER: ${{ job.services.clamav.id }}
+        run: |
+          test -n "$CLAMAV_CONTAINER"
+          ready=false
+          for _ in $(seq 1 60); do
+            if nc -z localhost 3310; then ready=true; break; fi
+            sleep 5
+          done
+          if [[ "$ready" != true ]]; then docker logs "$CLAMAV_CONTAINER" >&2; exit 1; fi
+          timeout 10 bash -c 'echo PING | nc localhost 3310'
+      - name: Check final backend lint with project tools
+        if: ${{ matrix.mode == 'final' }}
+        run: |
+          set -o pipefail
+          poetry run lint 2>&1 | tee linux-validation/lint.log
+      - name: Run identical timezone cases with measured six-file branch coverage
+        run: |
+          set -uo pipefail
+          include='*/backend/api/external/v1/routes.py,*/backend/api/features/blocks/routes.py,*/backend/api/features/graph_executions/review/service.py,*/backend/blocks/time_blocks.py,*/backend/copilot/tools/helpers.py,*/backend/executor/utils.py'
+          set +e
+          timeout --signal=INT --kill-after=15s 420s \
+            poetry run coverage run --branch --include="$include" --data-file=linux-validation/.coverage \
+            -m pytest -vv --tb=short -o faulthandler_timeout=90 \
+            backend/api/external/v1/routes_test.py::test_execute_time_block_uses_the_profile_or_configured_timezone \
+            backend/api/features/blocks/routes_test.py::test_execute_graph_block_forwards_execution_context \
+            backend/api/features/graph_executions/review/resume_reads_test.py::test_a_resumed_run_reads_its_user_and_settings_side_by_side_then_its_workspace \
+            backend/executor/run_start_reads_test.py::test_a_new_run_reads_its_user_and_settings_side_by_side_then_its_workspace \
+            backend/copilot/tools/helpers_test.py::test_execute_time_block_uses_profile_or_configured_timezone \
+            backend/blocks/time_blocks_test.py \
+            --junitxml=linux-validation/regressions.xml \
+            2>&1 | tee linux-validation/regressions.log
+          statuses=("${PIPESTATUS[@]}")
+          printf 'command_exit=%s\ntee_exit=%s\n' "${statuses[0]}" "${statuses[1]}" > linux-validation/regressions-exit.txt
+          poetry run coverage json --data-file=linux-validation/.coverage -o linux-validation/coverage.json
+          report_status=$?
+          printf 'json_report_exit=%s\n' "$report_status" >> linux-validation/regressions-exit.txt
+          if (( statuses[0] != 0 )); then exit "${statuses[0]}"; fi
+          if (( statuses[1] != 0 )); then exit "${statuses[1]}"; fi
+          exit "$report_status"
+      - name: Run mandatory architecture and all-block harness
+        if: ${{ always() && matrix.mode == 'final' }}
+        run: |
+          set -uo pipefail
+          set +e
+          timeout --signal=INT --kill-after=15s 600s \
+            poetry run pytest -q --tb=short -o faulthandler_timeout=90 \
+            backend/util/architecture*_test.py backend/blocks/test/test_block.py \
+            --junitxml=linux-validation/mandatory.xml \
+            2>&1 | tee linux-validation/mandatory.log
+          statuses=("${PIPESTATUS[@]}")
+          printf 'command_exit=%s\ntee_exit=%s\n' "${statuses[0]}" "${statuses[1]}" > linux-validation/mandatory-exit.txt
+          if (( statuses[0] != 0 )); then exit "${statuses[0]}"; fi
+          exit "${statuses[1]}"
+      - name: Preserve evidence with real failures intact
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: autogpt-16726-sync-${{ matrix.mode }}-${{ env.TARGET_SHA }}
+          path: autogpt_platform/backend/linux-validation/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
